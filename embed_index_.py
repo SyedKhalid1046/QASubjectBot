@@ -1,10 +1,10 @@
-"""Embedding, BM25 Keyword, and FAISS Vector Indexing Module for QASubjectBot.
+"""Embedding, BM25 Keyword, and NumPy Vector Indexing Module for QASubjectBot.
 
 Handles:
 1. Dense vector embedding generation using Sentence-Transformers (default: all-MiniLM-L6-v2) or OpenAI embeddings.
 2. Sparse keyword indexing via BM25 (rank-bm25) for high-accuracy exact keyword matching.
 3. Hybrid Search combining Dense Vector Search + Sparse BM25 via Reciprocal Rank Fusion (RRF).
-4. Building, incrementally updating, and persisting FAISS + BM25 indexes to disk.
+4. Building, incrementally updating, and persisting NumPy vector + BM25 indexes to disk.
 5. Metadata mapping and persistence.
 """
 
@@ -14,7 +14,6 @@ import pickle
 import re
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-import faiss
 import numpy as np
 try:
     from rank_bm25 import BM25Okapi
@@ -113,11 +112,11 @@ class EmbeddingEngine:
 
 
 class VectorStoreIndex:
-    """Manages the FAISS index and BM25 keyword index lifecycle: creation, serialization, deserialization, and hybrid search."""
+    """Manages the NumPy vector index and BM25 keyword index lifecycle: creation, serialization, deserialization, and hybrid search."""
 
     def __init__(self, embedding_engine: EmbeddingEngine):
         self.embedding_engine = embedding_engine
-        self.index: Optional[faiss.IndexFlatIP] = None
+        self.index: Optional[np.ndarray] = None
         self.chunks: List[DocumentChunk] = []
         self.bm25: Optional[Any] = None
         self.tokenized_corpus: List[List[str]] = []
@@ -134,7 +133,7 @@ class VectorStoreIndex:
         print(f"[BM25] Built BM25 index over {len(self.tokenized_corpus)} chunk documents.")
 
     def build_from_chunks(self, chunks: List[DocumentChunk]) -> "VectorStoreIndex":
-        """Builds an exact Cosine Similarity FAISS index (IndexFlatIP) and BM25 index from DocumentChunk instances."""
+        """Builds an exact cosine-similarity NumPy vector index and BM25 index from DocumentChunk instances."""
         if not chunks:
             raise ValueError("Cannot build vector index from empty chunk list.")
 
@@ -147,14 +146,9 @@ class VectorStoreIndex:
             print(f"[EMBEDDING ERROR] Failed to embed text chunks for {sources}: {embed_err}")
             raise
 
-        try:
-            # Initialize FAISS IndexFlatIP (Inner Product over unit vectors = Cosine Similarity)
-            self.index = faiss.IndexFlatIP(self.embedding_engine.dimension)
-            self.index.add(embeddings)
-            self.chunks = list(chunks)
-        except Exception as faiss_err:
-            print(f"[FAISS ERROR] Failed to add embeddings to FAISS index: {faiss_err}")
-            raise
+        # Embeddings are already L2-normalized, so dot product equals cosine similarity.
+        self.index = np.asarray(embeddings, dtype=np.float32)
+        self.chunks = list(chunks)
 
         # Build BM25 Index
         try:
@@ -163,7 +157,7 @@ class VectorStoreIndex:
             print(f"[BM25 ERROR] Failed to build BM25 index: {bm25_err}")
             raise
 
-        print(f"[INDEX] Successfully built FAISS Index ({self.index.ntotal} vectors) + BM25 Index.")
+        print(f"[INDEX] Successfully built NumPy vector index ({self.index.shape[0]} vectors) + BM25 Index.")
         return self
 
     def save(
@@ -171,7 +165,7 @@ class VectorStoreIndex:
         index_dir: str = DEFAULT_INDEX_DIR,
         chunks_path: Optional[str] = DEFAULT_CHUNKS_PATH,
     ):
-        """Saves FAISS index binary, associated chunk metadata, and BM25 state to disk.
+        """Saves NumPy vectors and associated chunk metadata to disk.
         Atomically regenerates processed_chunks.json and metadata.json from the same chunk list
         in the same function call so they can never diverge.
         """
@@ -181,11 +175,11 @@ class VectorStoreIndex:
         index_dir = os.path.abspath(index_dir)
         os.makedirs(index_dir, exist_ok=True)
 
-        index_file = os.path.join(index_dir, "index.faiss")
+        embeddings_file = os.path.join(index_dir, "embeddings.npy")
         metadata_file = os.path.join(index_dir, "metadata.json")
 
-        # Write FAISS binary index
-        faiss.write_index(self.index, index_file)
+        # Persist normalized vectors as a portable NumPy file (no native FAISS DLL).
+        np.save(embeddings_file, np.asarray(self.index, dtype=np.float32))
 
         # Single source of truth for both metadata.json and processed_chunks.json
         serialized_chunks = [c.to_dict() for c in self.chunks]
@@ -202,7 +196,7 @@ class VectorStoreIndex:
                 json.dump(serialized_chunks, f, indent=2, ensure_ascii=False)
             print(f"[INDEX] Synchronized {len(self.chunks)} chunks to: {chunks_path}")
 
-        print(f"[INDEX] Saved FAISS index and metadata to: {index_dir}")
+        print(f"[INDEX] Saved NumPy vector index and metadata to: {index_dir}")
 
     @classmethod
     def load(
@@ -210,32 +204,56 @@ class VectorStoreIndex:
         index_dir: str = DEFAULT_INDEX_DIR,
         embedding_engine: Optional[EmbeddingEngine] = None,
     ) -> "VectorStoreIndex":
-        """Loads FAISS index and metadata from disk and initializes BM25 index."""
+        """Loads NumPy vectors and metadata from disk and initializes BM25 index."""
         index_dir = os.path.abspath(index_dir)
-        index_file = os.path.join(index_dir, "index.faiss")
+        embeddings_file = os.path.join(index_dir, "embeddings.npy")
         metadata_file = os.path.join(index_dir, "metadata.json")
 
-        if not os.path.exists(index_file) or not os.path.exists(metadata_file):
-            raise FileNotFoundError(f"FAISS index files not found in '{index_dir}'. Run embed_index.py first.")
+        if not os.path.exists(metadata_file):
+            raise FileNotFoundError(
+                f"Index metadata not found in '{index_dir}'. Run embed_index.py first."
+            )
 
         if embedding_engine is None:
             embedding_engine = EmbeddingEngine()
 
         instance = cls(embedding_engine)
-        instance.index = faiss.read_index(index_file)
 
         with open(metadata_file, "r", encoding="utf-8") as f:
             raw_metadata = json.load(f)
         instance.chunks = [DocumentChunk.from_dict(item) for item in raw_metadata]
 
+        if os.path.exists(embeddings_file):
+            instance.index = np.load(embeddings_file).astype(np.float32, copy=False)
+        else:
+            # One-time migration from an older FAISS-only index: rebuild vectors
+            # from saved chunk metadata without re-ingesting the original documents.
+            if not instance.chunks:
+                raise ValueError("Index metadata contains no chunks; cannot rebuild vectors.")
+            print("[INDEX] NumPy vectors not found. Re-embedding saved chunks for migration...")
+            instance.index = instance.embedding_engine.embed_texts(
+                [chunk.text for chunk in instance.chunks]
+            )
+            np.save(embeddings_file, instance.index)
+
+        if instance.index.ndim != 2 or instance.index.shape[0] != len(instance.chunks):
+            raise ValueError(
+                "Vector/metadata mismatch: embeddings.npy must contain one vector per metadata chunk."
+            )
+        if instance.index.shape[1] != instance.embedding_engine.dimension:
+            raise ValueError(
+                f"Embedding dimension mismatch: stored={instance.index.shape[1]}, "
+                f"current={instance.embedding_engine.dimension}. Use the same embedding model."
+            )
+
         # Reconstruct BM25 index
         instance._rebuild_bm25()
 
-        print(f"[INDEX] Loaded FAISS index ({instance.index.ntotal} vectors) + BM25 index from: {index_dir}")
+        print(f"[INDEX] Loaded NumPy vector index ({instance.index.shape[0]} vectors) + BM25 index from: {index_dir}")
         return instance
 
     def add_chunks(self, new_chunks: List[DocumentChunk]):
-        """Incrementally adds new chunks to the in-memory FAISS and BM25 index without full rebuild."""
+        """Incrementally adds new chunks to the in-memory NumPy vector and BM25 indexes without full rebuild."""
         if not new_chunks:
             return
 
@@ -247,15 +265,12 @@ class VectorStoreIndex:
             print(f"[EMBEDDING ERROR] Failed to embed new chunks for {sources}: {embed_err}")
             raise
 
+        embeddings = np.asarray(embeddings, dtype=np.float32)
         if self.index is None:
-            self.index = faiss.IndexFlatIP(self.embedding_engine.dimension)
-
-        try:
-            self.index.add(embeddings)
-            self.chunks.extend(new_chunks)
-        except Exception as faiss_err:
-            print(f"[FAISS ERROR] Failed to add new embeddings to FAISS index: {faiss_err}")
-            raise
+            self.index = embeddings
+        else:
+            self.index = np.vstack((self.index, embeddings))
+        self.chunks.extend(new_chunks)
 
         # Rebuild BM25 with all chunks
         try:
@@ -264,29 +279,28 @@ class VectorStoreIndex:
             print(f"[BM25 ERROR] Failed to rebuild BM25 index with new chunks: {bm25_err}")
             raise
 
-        print(f"[INDEX] Added {len(new_chunks)} new chunks. Total index vectors: {self.index.ntotal}")
+        print(f"[INDEX] Added {len(new_chunks)} new chunks. Total index vectors: {self.index.shape[0]}")
 
     def search_dense(
         self,
         query: str,
         top_k: int = 10,
     ) -> List[Tuple[DocumentChunk, float]]:
-        """Dense semantic vector similarity search via FAISS."""
+        """Dense semantic vector similarity search via NumPy cosine similarity."""
         if self.index is None or not self.chunks:
             raise ValueError("Index is not loaded.")
 
         top_k = min(top_k, len(self.chunks))
         query_vec = self.embedding_engine.embed_query(query)
 
-        scores, indices = self.index.search(query_vec, top_k)
+        # Both query and document vectors are L2-normalized; dot product is cosine similarity.
+        scores = np.matmul(self.index, query_vec[0])
+        indices = np.argsort(scores)[::-1][:top_k]
 
-        results = []
-        for score, idx in zip(scores[0], indices[0]):
-            if idx != -1 and idx < len(self.chunks):
-                sim_score = float(score)
-                results.append((self.chunks[idx], sim_score))
-
-        return results
+        return [
+            (self.chunks[int(idx)], float(scores[idx]))
+            for idx in indices
+        ]
 
     def search_bm25(
         self,
@@ -422,7 +436,7 @@ def verify_index_sync(
     len_meta = len(metadata_data)
     assert len_chunks == len_meta, (
         f"Index sync failed: len(processed_chunks.json) ({len_chunks}) != len(metadata.json) ({len_meta}). "
-        f"The UI and FAISS index are out of sync!"
+        f"The UI and vector index are out of sync!"
     )
 
     chunks_sources = sorted({
@@ -507,7 +521,7 @@ def build_and_save_index(
     index_dir: str = DEFAULT_INDEX_DIR,
     model_name: str = "all-MiniLM-L6-v2",
 ) -> VectorStoreIndex:
-    """End-to-end builder that loads chunks, generates embeddings, and saves the FAISS + BM25 index.
+    """End-to-end builder that loads chunks, generates embeddings, and saves the NumPy vectors + BM25 index.
     Regenerates processed_chunks.json and metadata.json from the same chunk list atomically.
     """
     chunks_path = os.path.abspath(chunks_path)
@@ -535,14 +549,14 @@ def reset_and_rebuild_index(
     chunks_path: Optional[str] = DEFAULT_CHUNKS_PATH,
     model_name: str = "all-MiniLM-L6-v2",
 ) -> VectorStoreIndex:
-    """Completely resets/clears the index directory and builds a fresh FAISS and BM25 index
+    """Completely resets/clears the index directory and builds a fresh NumPy vector and BM25 index
     from the provided chunks, regenerating both metadata.json and processed_chunks.json together.
     """
     index_dir = os.path.abspath(index_dir)
     os.makedirs(index_dir, exist_ok=True)
 
     # Clean out any old index files
-    for fname in ["index.faiss", "metadata.json", "bm25.pkl"]:
+    for fname in ["index.faiss", "embeddings.npy", "metadata.json", "bm25.pkl"]:
         fpath = os.path.join(index_dir, fname)
         if os.path.exists(fpath):
             try:
@@ -571,7 +585,7 @@ def add_chunks_to_index(
     updating both metadata.json and processed_chunks.json together.
     """
     index_dir = os.path.abspath(index_dir)
-    if not os.path.exists(os.path.join(index_dir, "index.faiss")):
+    if not os.path.exists(os.path.join(index_dir, "embeddings.npy")) and not os.path.exists(os.path.join(index_dir, "metadata.json")):
         # If no index exists, build fresh
         engine = EmbeddingEngine(model_name=model_name)
         store = VectorStoreIndex(engine)
@@ -594,7 +608,7 @@ def add_chunks_to_index(
 
 if __name__ == "__main__":
     print("\n========================================================")
-    print("     BUILDING HYBRID FAISS + BM25 FOR QASUBJECTBOT      ")
+    print("     BUILDING HYBRID NumPy vectors + BM25 FOR QASUBJECTBOT      ")
     print("========================================================\n")
     store = build_and_save_index()
 
